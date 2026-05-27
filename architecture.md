@@ -20,7 +20,9 @@
 
 ### Standalone Keeper 池
 
-选取若干 sentio node。每个这样的 node 由 sentio-node 拉起一个**独立的 `clickhouse-keeper` 进程**（跟 `clickhouse-server` 完全分离），所有 keeper 进程组成一个全局 Raft 集群。
+选取若干 sentio node。每个这样的 node 由 sentio-node 拉起一个**独立的 `clickhouse-keeper` 进程**（跟 `clickhouse-server` 完全分离），若干 keeper 进程组成一个 3 节点 Raft 集群。
+
+> 全局实际由**多个这样的 Raft 集群分片**组成（见 §6）。§2–§5 先以单个集群为例说明配置与故障处理，这些流程在每个分片内独立执行。
 
 ClickHouse 官方推荐生产环境使用 standalone keeper，原因：
 - CH server 崩溃 / OOM / 升级不影响 keeper（进程隔离）
@@ -59,6 +61,12 @@ Keeper Pool（3 节点 Raft quorum）:
         <log_storage_path>/var/lib/clickhouse-keeper/log</log_storage_path>
         <snapshot_storage_path>/var/lib/clickhouse-keeper/snapshots</snapshot_storage_path>
         <enable_reconfiguration>true</enable_reconfiguration>
+        <!-- 默认 100000 会导致 reconfig add 新成员时同步卡住：
+             leader 没有现成 snapshot 可以 ship，新成员追不上日志。
+             降到 ~50 让 leader 频繁出快照，新成员能快速 catch up。 -->
+        <coordination_settings>
+            <snapshot_distance>50</snapshot_distance>
+        </coordination_settings>
         <raft_configuration>
             <server><id>1</id><hostname>node-A</hostname><port>9234</port></server>
             <server><id>2</id><hostname>node-B</hostname><port>9234</port></server>
@@ -185,7 +193,14 @@ Keeper 配置中必须开启 reconfiguration：
   - 链上或 p2p 共识决定需要替换 keeper-2
                               │
                               ▼
-阶段 2: 候选节点启动 standalone keeper
+阶段 1.5: 在 leader 上强制出快照
+  - 在现存 leader（A 或 C）上执行 csnp，强制生成一份 snapshot，
+    供后续新成员加入时快速同步：
+      clickhouse-keeper-client -h node-A -p 9181 -q "csnp"
+  - 配合 <snapshot_distance>=50，新成员能在秒级 catch up
+                              │
+                              ▼
+阶段 2: 候选节点启动 standalone keeper（必须先于 reconfig add）
   - 选定 Node-D（已有 CH server，之前没跑 keeper）
   - D 上的 sentio-node 写入独立的 keeper 配置文件：
       cat > /etc/clickhouse-keeper/keeper_config.xml <<EOF
@@ -196,8 +211,15 @@ Keeper 配置中必须开启 reconfiguration：
               <log_storage_path>/var/lib/clickhouse-keeper/log</log_storage_path>
               <snapshot_storage_path>/var/lib/clickhouse-keeper/snapshots</snapshot_storage_path>
               <enable_reconfiguration>true</enable_reconfiguration>
+              <coordination_settings>
+                  <snapshot_distance>50</snapshot_distance>
+              </coordination_settings>
+              <!-- 注意：raft_configuration 必须列「故障前集群 + 自己」=[1,2,3,4]，
+                   不能列移除后的目标状态 [1,3,4]。否则新成员启动后会被现有
+                   集群以 "this node has been removed, stepping down" 拒绝。 -->
               <raft_configuration>
                   <server><id>1</id><hostname>node-A</hostname><port>9234</port></server>
+                  <server><id>2</id><hostname>node-B</hostname><port>9234</port></server>
                   <server><id>3</id><hostname>node-C</hostname><port>9234</port></server>
                   <server><id>4</id><hostname>node-D</hostname><port>9234</port></server>
               </raft_configuration>
@@ -206,15 +228,26 @@ Keeper 配置中必须开启 reconfiguration：
       EOF
   - sentio-node 拉起 clickhouse-keeper 进程：
       systemctl start clickhouse-keeper        # 或 sentio-node 直接 spawn
-  - keeper-4 启动后加入 Raft 集群，等待被 leader 识别
+  - 进程必须先跑起来，reconfig add 才能拿到新成员的确认；
+    顺序反了（先 reconfig 再起进程）会因 joint consensus 拿不到
+    新成员确认而回滚
                               │
                               ▼
-阶段 3: online reconfig（4LW 命令）
-  - 在现存的 leader（A 或 C）上执行：
-      echo "rcfg add server(id=4, hostname=node-D, port=9234)" | nc localhost 9181
-      echo "rcfg remove server(id=2)" | nc localhost 9181
+阶段 3: online reconfig（clickhouse-keeper-client，非 4LW）
+  - 25.8 不存在 rcfg 4LW 命令；reconfig 必须走 keeper-client，
+    它写 /keeper/config znode。在现存 leader（A 或 C）上执行：
+      clickhouse-keeper-client -h node-A -p 9181 \
+          -q "reconfig add 'server.4=node-D:9234;participant;1'"
+  - 等新成员日志追平 leader 后再移除旧成员（关键，否则 remove 会
+    把还没追上的新成员一起踢掉）。轮询新成员的 lgif：
+      while clickhouse-keeper-client -h node-D -p 9181 -q "lgif" \
+            | <last_committed_log_idx 未追上 leader>; do sleep 0.2; done
+  - 追平后再移除故障成员：
+      clickhouse-keeper-client -h node-A -p 9181 -q "reconfig remove '2'"
+  - 查看当前成员（没有任何 4LW 命令能列 Raft 成员，路径必须加引号）：
+      clickhouse-keeper-client -h node-A -p 9181 -q "get '/keeper/config'"
+  - 等 /keeper/config 反映 [1, 3, 4]
   - Raft 集群变为：keeper-1(A), keeper-3(C), keeper-4(D)
-  - 新选 leader
                               │
                               ▼
 阶段 4: 更新所有 CH 的 <zookeeper> 配置
@@ -241,8 +274,14 @@ Keeper 配置中必须开启 reconfiguration：
 ### 替换流程要点
 
 - **阶段 2 不影响任何现存 CH 或 keeper。** 启动一个新进程而已，跟全局其它服务隔离。
-- **阶段 4 的 `<zookeeper>` 更新不需要重启 CH。** `SYSTEM RELOAD CONFIG` 会重新连接 keeper 集群（会有秒级 session 抖动，写入短暂只读）。
-- **整个替换过程接近零停机。** 写入通过存活的 replica 继续，不依赖故障节点；只有 zookeeper 地址切换时有秒级窗口。
+- **阶段 4 的 `<zookeeper>` 更新不需要重启 CH。** `SYSTEM RELOAD CONFIG` 会重新连接 keeper 集群（会有秒级 session 抖动，写入短暂只读）。实测 25.8 上单个 CH 切换 keeper 池地址在 ~0.35 s 内完成，后台写入零失败。
+- **整个替换过程接近零停机。** 写入通过存活的 replica 继续，不依赖故障节点；只有 zookeeper 地址切换时有秒级窗口。实测在线替换全程写入断口 0.00 s。
+- **reconfig 的关键约束**（25.8 实测，详见可行性测试报告 §4）：
+  - 成员变更走 `clickhouse-keeper-client -q "reconfig add/remove ..."`，**不存在 `rcfg` 4LW 命令**；它写 `/keeper/config` znode。
+  - 新成员的 `<raft_configuration>` 必须列「故障前集群 + 自己」，不能列移除后的目标状态。
+  - 必须**先启动新成员进程，再 reconfig add**；顺序反了 joint consensus 会回滚。
+  - reconfig add 之后必须**等新成员日志追平 leader**（轮询 `lgif`）才能 reconfig remove，否则 remove 会把新成员一起踢掉。
+  - 配 `<snapshot_distance>≈50` + 阶段 1.5 的 `csnp`，避免新成员同步卡住。
 
 ### 配置持久化
 
@@ -252,7 +291,7 @@ Keeper 配置中必须开启 reconfiguration：
 - `SYSTEM RELOAD CONFIG` 让当前进程生效
 - 持久化保证 CH 重启后仍然读到新地址
 
-keeper 进程自己的配置文件（`/etc/clickhouse-keeper/keeper_config.xml`）也由 sentio-node 写入并持久化，但**不依赖 reload**：keeper 进程的成员变更走 `rcfg` 4LW 命令，配置文件只是用来保证进程重启后能正确加入集群。
+keeper 进程自己的配置文件（`/etc/clickhouse-keeper/keeper_config.xml`）也由 sentio-node 写入并持久化，但**不依赖 reload**：keeper 进程的成员变更走 `clickhouse-keeper-client -q "reconfig ..."`（写 `/keeper/config` znode），配置文件只是用来保证进程重启后能正确加入集群。
 
 ### 谁负责写文件、拉起进程
 
@@ -268,7 +307,7 @@ sentio-node 的本地编排模块：
      - 写 /etc/clickhouse-keeper/keeper_config.xml
      - systemctl start clickhouse-keeper（或拉起子进程）
   3. 如果本机退出 keeper 角色：
-     - 等 rcfg remove 完成
+     - 等 reconfig remove 完成（clickhouse-keeper-client）
      - systemctl stop clickhouse-keeper
   4. 所有节点：
      - 写 /etc/clickhouse-server/config.d/keeper-address.xml
@@ -291,27 +330,46 @@ sentio-node 的本地编排模块：
 
 ### 恢复方案
 
-利用 ClickHouse Keeper 的 **force recovery** 模式：
+利用 ClickHouse Keeper 的 **force recovery** 模式。
+
+> **注意（25.8 实测）**：`rcvr` 4LW 命令**只切换状态、不解锁请求**——发完之后 survivor 的 `ruok` 仍回 `imok`，但 `mntr` 显示 "not currently serving requests"，所有 reconfig 都被拒绝。因此 force recovery **不是单步操作**，而是「重写单成员配置 + 带 `--force-recovery` flag 重启 binary + 等进入 standalone」三步。
+
+force recovery 必须按以下三步让 survivor 进入可写的 standalone 状态：
 
 ```
-# 向存活的 keeper 节点发送 rcvr 4LW 命令
-echo "rcvr" | nc localhost 9181
-
-# 或者重启 keeper 进程时带 force-recovery 参数
-clickhouse-keeper --config /etc/clickhouse-keeper/keeper_config.xml --force-recovery
+(a) 重写 survivor 的 <raft_configuration>，只列它自己（单成员）：
+      cat > /etc/clickhouse-keeper/keeper_config.xml <<EOF
+      <clickhouse><keeper_server>
+          <tcp_port>9181</tcp_port><server_id>3</server_id>
+          ...
+          <coordination_settings><snapshot_distance>50</snapshot_distance></coordination_settings>
+          <raft_configuration>
+              <server><id>3</id><hostname>node-C</hostname><port>9234</port></server>
+          </raft_configuration>
+      </keeper_server></clickhouse>
+      EOF
+(b) 带 --force-recovery flag 重启 keeper 进程（经 image entrypoint 起，
+    让它处理用户切换）：
+      clickhouse-keeper --config /etc/clickhouse-keeper/keeper_config.xml --force-recovery
+(c) 等 mntr 的 zk_server_state 变为 "standalone"（实测 ~3 秒）：
+      while [ "$(echo mntr | nc node-C 9181 | grep zk_server_state)" != standalone ]; do sleep 1; done
 ```
 
-这会让存活的 keeper-3 单节点进入 recovery 模式，允许强制修改 raft 配置：
+进入 standalone 之后才能扩回 quorum：
 
 ```
-1. 在 keeper-3 (node-C) 上执行 force recovery
+1. survivor keeper-3 (node-C) 完成上面三步，进入 standalone
 2. 选定 2 个候选节点（node-D, node-E）启动 standalone keeper：
-   - D 和 E 上的 sentio-node 写入 keeper_config.xml（含 A、C、D、E）
+   - D 和 E 上的 sentio-node 写入 keeper_config.xml
+     （raft_configuration = [survivor + 候选] = [3, 4, 5]）
    - sentio-node 拉起 clickhouse-keeper 进程
-3. 在 keeper-3 上通过 rcfg 添加 D 和 E
-4. quorum 恢复：keeper-3(C), keeper-4(D), keeper-5(E)
-5. 退出 recovery 模式
-6. 所有 CH 更新 <zookeeper> 配置 + SYSTEM RELOAD CONFIG
+3. 在 keeper-3 上用 clickhouse-keeper-client 依次 reconfig add D / E，
+   每加一个都等其 lgif 追上 leader（同 §4 的约束）：
+      clickhouse-keeper-client -h node-C -p 9181 -q "reconfig add 'server.4=node-D:9234;participant;1'"
+      clickhouse-keeper-client -h node-C -p 9181 -q "reconfig add 'server.5=node-E:9234;participant;1'"
+4. 等 /keeper/config 变为 [3, 4, 5]，quorum 恢复
+5. 所有 CH 更新 <zookeeper> 配置 + SYSTEM RELOAD CONFIG
+6. 验证 ReplicatedMergeTree 的 INSERT 重新工作
 ```
 
 ### 需要协议层面的保障
@@ -322,42 +380,109 @@ force recovery 是破坏性操作——恢复后以存活的那个节点的元�
 - 不应该由单个节点自动触发
 - 恢复后应该对 replica 做一致性校验（对比 part checksum）
 
-## 6. 与现有架构的关系
+## 6. 多 Keeper 集群分片
 
-### 这个方案在解决什么
+全局不是单一一个 Keeper 集群，而是 **M 个互相独立的 3 节点 Raft 集群（shard）**，用户按确定性规则分散到这些 shard 上。
 
-| 问题 | 之前的方案（user-data-ha.md） | 本方案 |
-|------|---------------------------|--------|
-| USER 数据如何跨节点同步 | housegate 多路写入 | **ReplicatedMergeTree 自动同步** |
-| 数据一致性 | housegate 应用层保障 | ClickHouse 内部 Raft + deduplication 保障 |
-| 写入延迟 | 最慢 replica 决定 | Keeper 协调 + 并行复制 |
-| 跨节点网络 | housegate 连所有 CH，不需 CH 间互联 | **CH 间需要互联**（复制走 CH 内部协议） |
-| Keeper 依赖 | 不需要 | **需要全局 Keeper 池**（standalone 进程） |
+单一 quorum 扛不住全网：所有表的写入协调都挤在一个 Raft group（每次 INSERT = 多数派 RTT），且一个 quorum 丢失会让全网 `ReplicatedMergeTree` 变 read-only。分片把**写吞吐、爆炸半径、跨地域 RTT** 都按 shard 收敛——一个 shard 故障只影响落在它上面的用户，还能把某用户的 keeper shard 放在其 replica 同 region 以降低协调延迟。
 
-### 选择依据
+§2–§5 描述的就是其中一个 shard 的配置与生命周期；§4 的成员替换、§5 的 force recovery 在每个 shard 内独立执行。
 
-本方案和 housegate 多路写是**互斥的两种方案**。选择哪个取决于对以下因素的权衡：
+### 用 auxiliary_zookeepers 接线
 
-| 因素 | ReplicatedMergeTree + Keeper 池 | housegate 多路写 |
-|------|-------------------------------|-----------------|
-| CH 间网络要求 | 需要（part 复制走 CH 内部 9009 端口） | 不需要 |
-| 全局依赖 | 全局 Keeper 池（standalone 进程） | 无（housegate 直接管理所有 CH） |
-| 一致性保证 | ClickHouse 内置 dedup + quorum | 应用层控制 |
-| 实现成本 | 低（利用 CH 原生能力） | 高（自建多路同步逻辑） |
-| 运维复杂度 | 需管理 Keeper 池 + force-recovery | 纯应用层，无需协调服务 |
-| 去中心化程度 | 🟡 全局 Keeper 池是共享依赖 | ✅ 每个节点完全自治 |
+一个 CH server 同时连多个 keeper 集群：默认 `<zookeeper>` + 若干 `<auxiliary_zookeepers>`（CH 原生能力，非 experimental）。
 
-### 共存方案（推荐）
-
-```
-PROCESSOR 数据 → 确定性冗余（不变）
-USER 数据     → ReplicatedMergeTree（本方案）
-                ←→ 但需要 CH 间网络互通 + 全局 Keeper 池
+```xml
+<!-- config.d/keeper-address.xml -->
+<clickhouse>
+    <zookeeper>                          <!-- shard_1 -->
+        <node><host>node-A</host><port>9181</port></node>
+        <node><host>node-B</host><port>9181</port></node>
+        <node><host>node-C</host><port>9181</port></node>
+    </zookeeper>
+    <auxiliary_zookeepers>
+        <keeper_shard_2>
+            <node><host>node-F</host><port>9181</port></node>
+            <node><host>node-G</host><port>9181</port></node>
+            <node><host>node-H</host><port>9181</port></node>
+        </keeper_shard_2>
+    </auxiliary_zookeepers>
+</clickhouse>
 ```
 
-如果网络不允许 CH 间互通（防火墙、NAT），则回退到 housegate 多路写（user-data-ha.md 的方案）。
+建表时用 ensemble 名前缀把表路由到指定 shard，无前缀走默认：
 
-## 7. 网络拓扑要求
+```sql
+ENGINE = ReplicatedMergeTree('keeper_shard_2:/clickhouse/tables/{shard}/db_user_xyz/events', '{replica}')
+```
+
+**为什么用 auxiliary_zookeepers，而不是让每个 CH 只连一个集群**：一个 indexer 同时服务很多用户，这些用户落在不同 shard 上。auxiliary_zookeepers 让同一个节点跨多个 shard 托管表，replica set 可以跨 shard 自由组合。若每个 CH 只连一个集群，就得把机群按 shard 切成互不相交的孤岛——一个 indexer 没法同时属于两个孤岛，等于退回「每个 replica set 自带 keeper」的老问题（2 节点 replica set 凑不出 quorum）。
+
+### 实施约束
+
+- **表→shard 映射必须确定性且全网一致。** 一张表的所有 replica 必须用同一个 ensemble（路径写死在表定义里）；映射规则需上链/p2p 共识，且各节点本地 `auxiliary_zookeepers` 的「名字→物理节点」解析要一致。
+- **跨 shard 迁移代价高。** rebalance 时把表从一个 shard 挪到另一个 = 改 zk 路径 = detach + 新 ensemble 重建元数据 + re-fetch part，不是 reconfig 能做的。shard 内换成员（§4/§5）和表换 shard 是两件事。
+- **每个 shard 独立运维。** §4 替换、§5 force recovery、监控指标都按 shard 维度各跑一套。
+
+## 7. 备选架构:本地集群 + 代理(两层复制)
+
+> 这是一个**自洽的备选架构**,不是当前采用的方案。当「节点内 CH 级容错 + 本地恢复不污染全局 + 全局只算一份 replica」成为硬需求时,可以考虑它。
+
+### 设计
+
+- **节点内**:多个 CH 实例 + 本地 keeper,组成一个本地 replicated 集群(一张表在本机有多份)。
+- **代理**:对上跟全局 keeper 通信,把整个本地集群**伪装成全局视角里的一个 replica**。
+- **结果**:同一张表,**节点内 replicated(本地 keeper)+ 节点间 replicated(全局 keeper)**,两层复制并存。
+
+```
+全局 keeper ── 把每个 node 当成「一个 replica」
+   │
+   ├── node-A 的代理  ─┐ (本地 keeper + CH×N,本地 replicated)
+   ├── node-B 的代理  ─┤  ← 代理对上是一个 replica,对下是一个集群
+   └── node-C 的代理  ─┘
+```
+
+### 核心收益
+
+相对单 CH / node,它唯一独有的价值是:**把节点内的复制/恢复完全留在本地,同时对全局只暴露一个干净的 replica。** 具体:
+
+1. **节点内 CH 级容错,恢复走 LAN 不走全局。** 本地某实例崩溃/单盘故障,代理切到存活实例,全局层无感;坏实例从本地兄弟重新同步(loopback/LAN),不需要跨节点、跨 region 拉整份数据。单 CH 方案里 CH 进程一崩,该 node-replica 整体下线,回来还要从别的 node 跨网络追平。
+2. **节点内零停机维护。** 本地实例逐个升级/重启,对全局暴露的逻辑 replica 始终在线。
+3. **全局账目诚实。** 同机多份不是独立故障域,藏在一个逻辑 replica 后,全局 `insert_quorum`/replica 计数不被同机副本虚高误导。
+
+### 成本:代理是一座「跨两个 ensemble 的 part 级桥」
+
+铁律——一张表的所有 replica 必须共享同一个 ensemble——决定了代理**不可能是薄壳**。本地实例没法既属于本地 keeper 又属于全局 keeper 的同一张表,现实只能是:
+
+- 本地集群是表 `T_local`(本地 ensemble),全局视角是表 `T_global`(全局 ensemble);
+- **代理在两者之间双向搬 part**,自己保证:跨域 dedup(本地插入的 part 推到全局后不能弹回重插)、block-id/part-name 对账、两边 log_pointer 映射、桥在传输中途崩溃的两侧一致性;
+- 前置实例上至少有一份**数据双存**。
+
+这等于把 ClickHouse 最难的复制逻辑在边界上重写一遍,是本方案真正昂贵、且容易出一致性 bug 的地方。
+
+### 何时值得 / 更便宜的替代
+
+- 只想扛**单盘故障** → 存储层冗余(RAID / 复制卷)垫在单 CH 下面即可,**不用桥**。
+- 只想要**节点内多份 + 读扩展** → 本地实例**直接注册成全局 replica**(不要本地 keeper、不要桥),代价是全局复制日志带上节点内 part 流动、quorum 记账要手动扣掉同机副本。
+- **只有当「节点内 CH 进程级容错 + 本地恢复不污染全局 + 全局只算一份」整组都要**时,本架构才是唯一能干净拿到的方案。
+
+### 不变的事实
+
+节点级 HA 仍然来自**别的 node**(全局层);本地这层**不增加抗整机宕的能力**,它增加的是「抗节点内故障 + 本地运维优雅 + 全局视图干净」。
+
+### 选型结论:推荐当前方案,本架构仅作备选
+
+权衡下来,**默认应选当前方案(单 CH / node + 全局 keeper),本架构只在很窄的条件下才值得**。理由:
+
+- **收益窄**:本架构多给的全是**节点内**的优雅(CH 级容错、LAN 内恢复、本地零停机升级、账目干净),一个都**不增加抗整机宕的 HA**;QPS 也不涨(瓶颈是全局协调 + 跨节点数据搬运,两个方案共享)。
+- **成本巨大**:代理是一座跨两个 ensemble 的 part 级桥,等于把 ClickHouse 最难、最易出一致性 bug 的复制逻辑在边界上**重写一遍**。这恰恰违背了 §1 选 ReplicatedMergeTree 的初衷——**就是为了不自建复制层**。
+- **收益大多有更便宜的拿法**:抗单盘故障用 RAID / 复制卷;节点重启抖动本就被别的 node 兜住;读扩展跨 node 加 replica(顺带给 HA)或本地实例直接挂全局 keeper(不要本地 keeper、不要桥)。
+
+**仅当以下三条同时成立**才考虑本架构:① 一个 node 本身就是高配大机、内部必须多 CH 做进程级隔离/升级;② 跨节点副本很少、任何 node-replica 的短暂掉线都不可接受;③ 团队有能力长期维护一个正确的 part 级桥。对节点是普通 indexer 的去中心化网络,这三条基本不会同时成立。
+
+> 原则:**当原生复制够用时,别在它上面再叠一层自己的复制。** 当前方案就是"够用"的那种情况。
+
+## 8. 网络拓扑要求
 
 启用本方案后，每个 sentio node 涉及以下端口：
 
@@ -366,7 +491,7 @@ USER 数据     → ReplicatedMergeTree（本方案）
 | 9000 (TCP) | clickhouse-server | 客户端 → CH | CH native 协议 |
 | 9009 (TCP) | clickhouse-server | **CH ↔ CH** | interserver 协议（part 复制） |
 | 8123 (HTTP) | clickhouse-server | 客户端 → CH | CH HTTP 接口 |
-| 9181 (TCP) | clickhouse-keeper | **所有 CH → 所有 keeper** | keeper client 端口（CH 连 keeper，接受 `rcfg` 4LW） |
+| 9181 (TCP) | clickhouse-keeper | **所有 CH → 所有 keeper** | keeper client 端口（CH 连 keeper，也是 `clickhouse-keeper-client` 执行 reconfig 的端口） |
 | 9234 (TCP) | clickhouse-keeper | **keeper ↔ keeper** | keeper Raft 端口（选举、日志复制） |
 
 **9009 端口必须在 replica 之间互通。** part 数据通过 CH 内部的 interserver HTTP 协议在节点间直接传输，不走 Keeper。
@@ -375,7 +500,7 @@ USER 数据     → ReplicatedMergeTree（本方案）
 
 **9234 端口只需在 keeper 节点之间互通。** Raft 选举和日志复制走这个端口，与 CH server 无关。
 
-## 8. Keeper 池成员选择
+## 9. Keeper 池成员选择
 
 在去中心化网络中，哪些 node 运行 keeper 不能由中心化指定。节点成为 keeper 提供者就是**写一份 keeper 配置文件，由 sentio-node 拉起 clickhouse-keeper 进程**。
 
@@ -383,7 +508,7 @@ USER 数据     → ReplicatedMergeTree（本方案）
 
 - 每 N 个 epoch，从活跃 indexer 中随机选 3 个作为 keeper 提供者
 - 选中节点写入 keeper_config.xml 并启动 clickhouse-keeper 进程
-- 未选中节点先等 rcfg remove 完成，再停止 clickhouse-keeper 进程
+- 未选中节点先等 reconfig remove 完成，再停止 clickhouse-keeper 进程
 - 所有 CH 的 `<zookeeper>` 配置随之更新
 - 优点：公平，无中心化指定
 - 缺点：频繁换 keeper 会导致 CH 频繁断连重连 Keeper
@@ -401,14 +526,3 @@ USER 数据     → ReplicatedMergeTree（本方案）
 - 节点自愿报名成为 keeper 提供者
 - 网络从报名的节点中选取 3 个
 - 被选中的节点获得额外奖励
-
-## 9. 与 user-data-ha.md 的关系
-
-本方案是对 user-data-ha.md 的补充方案。两个文档描述了两种可选的 USER 数据 HA 路径：
-
-| 条件 | 适用方案 | 文档 |
-|------|---------|------|
-| CH 间 9009 互通 + 接受全局 Keeper 池 | ReplicatedMergeTree | 本文档 |
-| CH 间网络隔离 / 不接受全局依赖 | housegate 多路写 | user-data-ha.md |
-
-两个方案可以共存——不同用户可以选择不同的 HA 模式。
