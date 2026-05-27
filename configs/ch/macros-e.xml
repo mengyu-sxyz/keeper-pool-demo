@@ -1,0 +1,6 @@
+<clickhouse>
+    <macros>
+        <shard>shard1</shard>
+        <replica>ch-e</replica>
+    </macros>
+</clickhouse>

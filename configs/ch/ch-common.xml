@@ -1,0 +1,20 @@
+<clickhouse>
+    <zookeeper>
+        <node><host>keeper-1</host><port>9181</port></node>
+        <node><host>keeper-3</host><port>9181</port></node>
+        <session_timeout_ms>30000</session_timeout_ms>
+    </zookeeper>
+    <listen_host>0.0.0.0</listen_host>
+    <remote_servers>
+        <demo_cluster>
+            <shard>
+                <internal_replication>true</internal_replication>
+                <replica><host>ch-a</host><port>9000</port></replica>
+                <replica><host>ch-b</host><port>9000</port></replica>
+                <replica><host>ch-c</host><port>9000</port></replica>
+                <replica><host>ch-d</host><port>9000</port></replica>
+                <replica><host>ch-e</host><port>9000</port></replica>
+            </shard>
+        </demo_cluster>
+    </remote_servers>
+</clickhouse>

@@ -1,0 +1,127 @@
+name: keeper-pool-demo
+
+x-ch-base: &ch-base
+  image: clickhouse/clickhouse-server:25.8
+  ulimits:
+    nofile:
+      soft: 262144
+      hard: 262144
+  environment:
+    CLICKHOUSE_SKIP_USER_SETUP: 1
+
+x-keeper-base: &keeper-base
+  image: clickhouse/clickhouse-keeper:25.8
+
+services:
+  ch-a:
+    <<: *ch-base
+    container_name: ch-a
+    hostname: ch-a
+    volumes:
+      - ./configs/ch/ch-common.xml:/etc/clickhouse-server/config.d/ch-common.xml
+      - ./configs/ch/macros-a.xml:/etc/clickhouse-server/config.d/macros.xml
+      - ch-a-data:/var/lib/clickhouse
+    networks: [demo]
+
+  ch-b:
+    <<: *ch-base
+    container_name: ch-b
+    hostname: ch-b
+    volumes:
+      - ./configs/ch/ch-common.xml:/etc/clickhouse-server/config.d/ch-common.xml
+      - ./configs/ch/macros-b.xml:/etc/clickhouse-server/config.d/macros.xml
+      - ch-b-data:/var/lib/clickhouse
+    networks: [demo]
+
+  ch-c:
+    <<: *ch-base
+    container_name: ch-c
+    hostname: ch-c
+    volumes:
+      - ./configs/ch/ch-common.xml:/etc/clickhouse-server/config.d/ch-common.xml
+      - ./configs/ch/macros-c.xml:/etc/clickhouse-server/config.d/macros.xml
+      - ch-c-data:/var/lib/clickhouse
+    networks: [demo]
+
+  ch-d:
+    <<: *ch-base
+    container_name: ch-d
+    hostname: ch-d
+    volumes:
+      - ./configs/ch/ch-common.xml:/etc/clickhouse-server/config.d/ch-common.xml
+      - ./configs/ch/macros-d.xml:/etc/clickhouse-server/config.d/macros.xml
+      - ch-d-data:/var/lib/clickhouse
+    networks: [demo]
+
+  ch-e:
+    <<: *ch-base
+    container_name: ch-e
+    hostname: ch-e
+    volumes:
+      - ./configs/ch/ch-common.xml:/etc/clickhouse-server/config.d/ch-common.xml
+      - ./configs/ch/macros-e.xml:/etc/clickhouse-server/config.d/macros.xml
+      - ch-e-data:/var/lib/clickhouse
+    networks: [demo]
+
+  keeper-1:
+    <<: *keeper-base
+    container_name: keeper-1
+    hostname: keeper-1
+    volumes:
+      - ./configs/keeper/keeper-1.xml:/etc/clickhouse-keeper/keeper_config.xml:ro
+      - keeper-1-data:/var/lib/clickhouse
+    networks: [demo]
+
+  keeper-2:
+    <<: *keeper-base
+    container_name: keeper-2
+    hostname: keeper-2
+    volumes:
+      - ./configs/keeper/keeper-2.xml:/etc/clickhouse-keeper/keeper_config.xml:ro
+      - keeper-2-data:/var/lib/clickhouse
+    networks: [demo]
+
+  keeper-3:
+    <<: *keeper-base
+    container_name: keeper-3
+    hostname: keeper-3
+    volumes:
+      - ./configs/keeper/keeper-3.xml:/etc/clickhouse-keeper/keeper_config.xml:ro
+      - keeper-3-data:/var/lib/clickhouse
+    networks: [demo]
+
+  keeper-4:
+    <<: *keeper-base
+    container_name: keeper-4
+    hostname: keeper-4
+    profiles: ["candidate"]
+    volumes:
+      - ./configs/keeper/keeper-4.xml:/etc/clickhouse-keeper/keeper_config.xml:ro
+      - keeper-4-data:/var/lib/clickhouse
+    networks: [demo]
+
+  keeper-5:
+    <<: *keeper-base
+    container_name: keeper-5
+    hostname: keeper-5
+    profiles: ["candidate"]
+    volumes:
+      - ./configs/keeper/keeper-5.xml:/etc/clickhouse-keeper/keeper_config.xml:ro
+      - keeper-5-data:/var/lib/clickhouse
+    networks: [demo]
+
+networks:
+  demo:
+    driver: bridge
+
+volumes:
+  ch-a-data: {}
+  ch-b-data: {}
+  ch-c-data: {}
+  ch-d-data: {}
+  ch-e-data: {}
+  keeper-1-data: {}
+  keeper-2-data: {}
+  keeper-3-data: {}
+  keeper-4-data: {}
+  keeper-5-data: {}
